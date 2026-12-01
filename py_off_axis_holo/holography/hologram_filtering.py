@@ -508,89 +508,6 @@ class OffAxisFilter(DFT):
 
         return 2 * np.abs(self.__call__(fringes)) / self.intensity(fringes)
 
-    def estimate_kna(self, sample, fp1=None, energy=0.995, margin=1.05, snr=3.0, rel=0.01, run=5):
-        """
-        Mask radius that keeps (nearly) all of the +1 order of the given holograms, limited so that
-        the mask does not reach the DC term or the -1 order.
-
-        Use when an object hologram with steep phase gradients spreads
-        the order far beyond the (compact) background order, and a mask sized on the background or
-        by the r/3 rule silently cuts those gradients off (dark regions in |S/B|).
-
-        Method (on the power spectrum summed over the stack):
-          * floor  = median of the whole spectrum (noise level);
-          * order  = ring-median profile about fp1, minus the floor, ignoring rings below rel x its
-                     peak (the faint halo of scattered light); r_order is the radius that contains
-                     `energy` of the remaining power within half the distance to DC;
-          * DC     = ring-median profile about the centre, leaving out a 90 deg double cone along
-                     the +/-1 orders; r_dc is where it first stays below snr * floor;
-          * limit  k_max = min(d - r_dc, 2 d - r_order) with d = |fp1 - DC| (no overlap with the DC
-                     term or with the -1 order), and k_max < d (required by off_axis_masks);
-          * kNA    = max(min(margin * r_order, k_max), d / 3): never below the classic d / 3 (the
-                     default radius used by calibrate), even if that overlaps the DC term.
-        Warns if the order needs more than k_max (information is lost to overlap), if the final mask
-        overlaps the DC term (increase the off-axis tilt to fix it), or if the order reaches the edge of
-        the spectrum (gradients beyond the camera's Nyquist limit are aliased).
-
-        :param sample: Object hologram(s), (M, N) or (K, M, N).
-        :param fp1: (row, col) of the +1 order; default: the calibrated one.
-        :param energy: Fraction of the order's excess power to keep. Default 0.995.
-        :param margin: Factor applied to r_order. Default 1.05.
-        :param snr: Threshold (in units of the floor) defining the edge of the DC term. Default 3.
-        :param rel: Rings of the order fainter than rel x its brightest ring are ignored. Default 0.01.
-        :return: kNA, r_order, r_dc (px), and the ring profiles about the +1 order and about DC
-            (in units of the floor).
-        :rtype: int, int, int, ndarray, ndarray
-        """
-
-        if fp1 is None:
-            assert self._fp1 is not None, "Calibrate first or pass fp1."
-            fp1 = self._fp1
-
-        fp1 = np.asarray(fp1, float)
-        P = power_spectrum(sample, self.input_shape)
-        shape = np.array(P.shape)
-        dc = shape / 2
-        d = float(np.hypot(*(fp1 - dc)))
-        floor = float(np.median(P))
-
-        rmax = int(d)
-        prof_p1 = radial_median_profile(P, fp1, rmax) / floor
-        prof_dc = radial_median_profile(P, dc, rmax, wedge_axis=fp1 - dc) / floor   # away from the orders
-
-        half = int(d / 2)
-        po = np.nan_to_num(prof_p1)
-        po = np.where(po >= rel * po[:half].max(), po, 0.0)
-        excess = np.clip(po - 1, 0, None) * (np.arange(rmax) + 0.5)
-        cum = np.cumsum(excess[:half])
-        r_order = int(np.searchsorted(cum, energy * cum[-1])) + 1
-        if prof_p1[half - 1] > snr:
-            warn(f"estimate_kna: the order is still {prof_p1[half - 1]:.1f}x the floor at half the distance "
-                 f"to DC ({half} px); it probably overlaps the DC term.")
-
-        below = prof_dc < snr
-        r_dc = next((i for i in range(rmax - run) if below[i:i + run].all()), rmax)
-
-        k_max = min(d - r_dc, 2 * d - r_order, d - 1)
-        k = margin * r_order
-        if k > k_max:
-            warn(f"The order needs a radius of ~{margin * r_order:.0f} px but only {k_max:.0f} px "
-                 f"fit before cross contamination.")
-            k = k_max
-        k = max(k, d / 3)                   # never smaller than the default (calibrate's d / 3)
-        if np.floor(k) > d - r_dc:
-            warn(f"The mask (radius {np.floor(k):.0f} px) overlaps the DC term (radius ~{r_dc} px, "
-                 f"{d:.0f} px from the +1 order) by ~{np.floor(k) - (d - r_dc):.0f} px. "
-                 f"Increase the off-axis tilt to separate them.")
-
-        past_edge = float(max(0.0, np.max(np.concatenate((r_order - fp1, r_order - (shape - 1 - fp1))))))
-        if past_edge > 0:
-            warn(f"The order extends ~{past_edge:.0f} px past the edge of the spectrum: "
-                 f"The steepest phase gradients exceed the camera's sampling and are aliased.")
-
-        kNA = int(np.floor(k))
-        return kNA, r_order, r_dc, prof_p1, prof_dc
-
     def calibrate(self, bckgrnd, kNA=-1, roi=None, optimize=True, visualize=False, method='centroid',
                   n_iter=10, tol=0.05, **kwargs):
         """
@@ -605,7 +522,7 @@ class OffAxisFilter(DFT):
             Removing it acts like a lens on the field (shifts the focus found by propagation).
         :param visualize: Show image of mask.
         :param method: Initial estimate of the order position: 'centroid' (power-weighted centroid of
-            the lobe; robust to defocus) or 'peak' (the brightest pixel; old behaviour).
+            the lobe; robust to defocus) or 'peak' (the brightest pixel).
         :param n_iter: Maximum number of refinement iterations.
         :param tol: Convergence tolerance on the order position (spectral pixels).
         :param kwargs: Optional arguments to find_centroid_in_roi (smooth, rel_thresh).
@@ -667,30 +584,6 @@ class OffAxisFilter(DFT):
         if visualize:
             view_filter(self.forwards(bckgrnd), self._mask)
         return roi, fp1
-
-    def maximize_passband(self, sample, **kwargs):
-        """
-        Resize the mask to fit the +1 order of a sample (object) hologram, keeping the calibrated
-        tilt and curvature. Call after calibrate() (or setting mask_center / curvature); the radius is chosen by
-        estimate_kna.
-
-        Resets window function.
-
-        :param sample: Object hologram(s), (M, N) or (K, M, N).
-        :param kwargs: Passed to estimate_kna (energy, margin, snr, rel).
-        :return: The new kNA.
-        :rtype: int
-        """
-
-        if not self.calibrated:
-            raise RuntimeError("Calibrate the filter before updating kNA.")
-        if self._stacked:
-            self.unstack_arrays()
-
-        kNA, _, _, _, _ = self.estimate_kna(sample, **kwargs)
-        self._set_filter(np.zeros(self.input_shape), self._fp1, kNA, *self._fit_params)
-        self._window = None
-        return kNA
 
     def reset(self):
         """
