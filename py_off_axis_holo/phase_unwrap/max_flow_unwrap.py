@@ -24,11 +24,6 @@ class UnwrapPUMA:
     """
     2D phase unwrapper using PUMA (graph-cut based) with the L1 potential
     V(x) = |x| (p = 1).
-
-    Usage
-    -----
-    unwrapper = PumaUnwrapper(connectivity=4, max_outer_iters=200)
-    phi, k = unwrapper.unwrap(psi)
     """
 
     def __init__(self, min_connectivity=True, max_iters=1000):
@@ -61,22 +56,23 @@ class UnwrapPUMA:
             edges.append(np.stack([idx[:-1, 1:].ravel(), idx[1:, :-1].ravel()], axis=1))
         return np.concatenate(edges, axis=0)
 
-    def _solve_max_flow(self, k, i_idx, j_idx, n_ij, direction, N):
+    def _solve_max_flow(self, k, i_idx, j_idx, n_ij, N):
         """
-        One binary move: each pixel may jump by `direction` (+1 or -1).
-        Optimal binary assignment found exactly via max-flow, for the
-        L1 potential V(x) = |x|.
+        One binary move: each pixel either stays (b = 0) or its wrap count
+        goes up by one (b = 1), k_new = k + b. The optimal b is found exactly
+        via max-flow, for the L1 potential V(x) = |x|.
+
+        Only +1 jumps are needed: the energy depends on k_i - k_j alone, so
+        lowering a set A by one is the same as raising its complement by one
+        followed by a global shift (Bioucas-Dias & Valadao 2007).
         Returns (k_new, changed).
         """
 
         x = k[i_idx] - k[j_idx] + n_ij  # current pairwise state (integer)
 
-        # For V(x) = |x|, A = D = |x| regardless of direction.
+        # pair energies for (bi, bj) = (0,0), (0,1), (1,0), (1,1)
         A = np.abs(x)
-        if direction == 1:
-            B, C = np.abs(x - 1), np.abs(x + 1)
-        else:
-            B, C = np.abs(x + 1), np.abs(x - 1)
+        B, C = np.abs(x - 1), np.abs(x + 1)
         D = A
 
         # theta(bi,bj) = A + (B-A)*bj + (D-B)*bi + K'*bi*(1-bj),  K' = B+C-A-D >= 0
@@ -125,7 +121,7 @@ class UnwrapPUMA:
         in_source[valid] = True
         b = (~in_source).astype(np.int64)
 
-        k_new = k + direction * b
+        k_new = k + b
         return k_new, not np.array_equal(k_new, k)
 
     def unwrap(self, psi):
@@ -156,13 +152,10 @@ class UnwrapPUMA:
         k = np.zeros(N, dtype=np.int64)
         prev_energy = self._total_energy(k, i_idx, j_idx, n_ij)
         for outer in range(self.max_iters):
-            improved = False
-            for direction in (1, -1):
-                k, changed = self._solve_max_flow(k, i_idx, j_idx, n_ij, direction, N)
-                improved = improved or changed
+            k, changed = self._solve_max_flow(k, i_idx, j_idx, n_ij, N)
             new_energy = self._total_energy(k, i_idx, j_idx, n_ij)
 
-            if not improved or new_energy >= prev_energy:
+            if not changed or new_energy >= prev_energy:
                 break
             prev_energy = new_energy
             if outer == self.max_iters-1:
